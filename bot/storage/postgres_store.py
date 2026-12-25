@@ -4,7 +4,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from bot.storage.base import MessageStore
-from bot.storage.models import ChatMessage
+from bot.storage.models import ChatMessage, ChatStyle
 
 
 def _normalize_dsn(dsn: str) -> str:
@@ -57,6 +57,17 @@ class PostgresMessageStore(MessageStore):
                 '''
                 CREATE INDEX IF NOT EXISTS idx_messages_chat_msgid
                 ON messages (chat_id, message_id DESC)
+                '''
+            )
+            await conn.execute(
+                '''
+                CREATE TABLE IF NOT EXISTS chat_styles (
+                    chat_id BIGINT PRIMARY KEY,
+                    instructions TEXT NOT NULL,
+                    previous_instructions TEXT,
+                    updated_by TEXT,
+                    updated_at TIMESTAMPTZ NOT NULL
+                )
                 '''
             )
             await conn.commit()
@@ -283,6 +294,118 @@ class PostgresMessageStore(MessageStore):
                 )
             await conn.commit()
             return cursor.rowcount if cursor.rowcount is not None else 0
+
+    async def get_chat_style(self, chat_id: int) -> ChatStyle | None:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cursor = await conn.execute(
+                '''
+                SELECT chat_id, instructions, previous_instructions, updated_by, updated_at
+                FROM chat_styles
+                WHERE chat_id = %s
+                LIMIT 1
+                ''',
+                (chat_id,),
+            )
+            row = await cursor.fetchone()
+        return self._row_to_style(row) if row is not None else None
+
+    async def save_chat_style(
+        self,
+        chat_id: int,
+        instructions: str,
+        updated_by: str | None = None,
+    ) -> ChatStyle:
+        pool = self._require_pool()
+        existing = await self.get_chat_style(chat_id)
+        previous_instructions = existing.instructions if existing is not None else ''
+        now = datetime.now(timezone.utc)
+        async with pool.connection() as conn:
+            await conn.execute(
+                '''
+                INSERT INTO chat_styles (
+                    chat_id,
+                    instructions,
+                    previous_instructions,
+                    updated_by,
+                    updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    instructions = EXCLUDED.instructions,
+                    previous_instructions = EXCLUDED.previous_instructions,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                ''',
+                (chat_id, instructions, previous_instructions, updated_by, now),
+            )
+            await conn.commit()
+        return ChatStyle(
+            chat_id=chat_id,
+            instructions=instructions,
+            previous_instructions=previous_instructions,
+            updated_by=updated_by,
+            updated_at=now,
+        )
+
+    async def undo_chat_style(
+        self,
+        chat_id: int,
+        updated_by: str | None = None,
+    ) -> ChatStyle | None:
+        pool = self._require_pool()
+        existing = await self.get_chat_style(chat_id)
+        if existing is None or existing.previous_instructions is None:
+            return None
+        restored = existing.previous_instructions
+        now = datetime.now(timezone.utc)
+        async with pool.connection() as conn:
+            await conn.execute(
+                '''
+                UPDATE chat_styles
+                SET instructions = %s,
+                    previous_instructions = NULL,
+                    updated_by = %s,
+                    updated_at = %s
+                WHERE chat_id = %s
+                ''',
+                (restored, updated_by, now, chat_id),
+            )
+            await conn.commit()
+        return ChatStyle(
+            chat_id=chat_id,
+            instructions=restored,
+            previous_instructions=None,
+            updated_by=updated_by,
+            updated_at=now,
+        )
+
+    async def reset_chat_style(self, chat_id: int) -> bool:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cursor = await conn.execute(
+                'DELETE FROM chat_styles WHERE chat_id = %s',
+                (chat_id,),
+            )
+            await conn.commit()
+            return bool(cursor.rowcount and cursor.rowcount > 0)
+
+    @staticmethod
+    def _row_to_style(row: dict) -> ChatStyle:
+        updated_at = row['updated_at']
+        if isinstance(updated_at, str):
+            updated_at = datetime.fromisoformat(updated_at)
+        return ChatStyle(
+            chat_id=int(row['chat_id']),
+            instructions=str(row['instructions']),
+            previous_instructions=(
+                str(row['previous_instructions'])
+                if row['previous_instructions'] is not None
+                else None
+            ),
+            updated_by=str(row['updated_by']) if row['updated_by'] is not None else None,
+            updated_at=updated_at,
+        )
 
     @staticmethod
     def _row_to_message(row: dict) -> ChatMessage:

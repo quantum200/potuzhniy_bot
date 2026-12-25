@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 
-from bot.storage.models import ChatMessage
+from bot.storage.models import ChatMessage, ChatStyle
 
 
 class MessageStore(ABC):
@@ -55,4 +55,29 @@ class MessageStore(ABC):
         chat_id: int,
         thread_id: int | None = None,
     ) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_chat_style(self, chat_id: int) -> ChatStyle | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def save_chat_style(
+        self,
+        chat_id: int,
+        instructions: str,
+        updated_by: str | None = None,
+    ) -> ChatStyle:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def undo_chat_style(
+        self,
+        chat_id: int,
+        updated_by: str | None = None,
+    ) -> ChatStyle | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def reset_chat_style(self, chat_id: int) -> bool:
         raise NotImplementedError

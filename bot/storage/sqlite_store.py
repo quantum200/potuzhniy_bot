@@ -4,7 +4,7 @@ from pathlib import Path
 import aiosqlite
 
 from bot.storage.base import MessageStore
-from bot.storage.models import ChatMessage
+from bot.storage.models import ChatMessage, ChatStyle
 
 
 class SQLiteMessageStore(MessageStore):
@@ -47,6 +47,17 @@ class SQLiteMessageStore(MessageStore):
             '''
             CREATE INDEX IF NOT EXISTS idx_messages_chat_msgid
             ON messages (chat_id, message_id DESC)
+            '''
+        )
+        await self._conn.execute(
+            '''
+            CREATE TABLE IF NOT EXISTS chat_styles (
+                chat_id INTEGER PRIMARY KEY,
+                instructions TEXT NOT NULL,
+                previous_instructions TEXT,
+                updated_by TEXT,
+                updated_at TEXT NOT NULL
+            )
             '''
         )
         await self._conn.commit()
@@ -265,6 +276,112 @@ class SQLiteMessageStore(MessageStore):
             )
         await conn.commit()
         return cursor.rowcount if cursor.rowcount is not None else 0
+
+    async def get_chat_style(self, chat_id: int) -> ChatStyle | None:
+        conn = self._require_connection()
+        cursor = await conn.execute(
+            '''
+            SELECT chat_id, instructions, previous_instructions, updated_by, updated_at
+            FROM chat_styles
+            WHERE chat_id = ?
+            LIMIT 1
+            ''',
+            (chat_id,),
+        )
+        row = await cursor.fetchone()
+        return self._row_to_style(row) if row is not None else None
+
+    async def save_chat_style(
+        self,
+        chat_id: int,
+        instructions: str,
+        updated_by: str | None = None,
+    ) -> ChatStyle:
+        conn = self._require_connection()
+        existing = await self.get_chat_style(chat_id)
+        previous_instructions = existing.instructions if existing is not None else ''
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        await conn.execute(
+            '''
+            INSERT INTO chat_styles (
+                chat_id,
+                instructions,
+                previous_instructions,
+                updated_by,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                instructions = excluded.instructions,
+                previous_instructions = excluded.previous_instructions,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            ''',
+            (chat_id, instructions, previous_instructions, updated_by, now_iso),
+        )
+        await conn.commit()
+        return ChatStyle(
+            chat_id=chat_id,
+            instructions=instructions,
+            previous_instructions=previous_instructions,
+            updated_by=updated_by,
+            updated_at=now,
+        )
+
+    async def undo_chat_style(
+        self,
+        chat_id: int,
+        updated_by: str | None = None,
+    ) -> ChatStyle | None:
+        conn = self._require_connection()
+        existing = await self.get_chat_style(chat_id)
+        if existing is None or existing.previous_instructions is None:
+            return None
+        restored = existing.previous_instructions
+        now = datetime.now(timezone.utc)
+        await conn.execute(
+            '''
+            UPDATE chat_styles
+            SET instructions = ?,
+                previous_instructions = NULL,
+                updated_by = ?,
+                updated_at = ?
+            WHERE chat_id = ?
+            ''',
+            (restored, updated_by, now.isoformat(), chat_id),
+        )
+        await conn.commit()
+        return ChatStyle(
+            chat_id=chat_id,
+            instructions=restored,
+            previous_instructions=None,
+            updated_by=updated_by,
+            updated_at=now,
+        )
+
+    async def reset_chat_style(self, chat_id: int) -> bool:
+        conn = self._require_connection()
+        cursor = await conn.execute(
+            'DELETE FROM chat_styles WHERE chat_id = ?',
+            (chat_id,),
+        )
+        await conn.commit()
+        return bool(cursor.rowcount and cursor.rowcount > 0)
+
+    @staticmethod
+    def _row_to_style(row: aiosqlite.Row) -> ChatStyle:
+        return ChatStyle(
+            chat_id=int(row['chat_id']),
+            instructions=str(row['instructions']),
+            previous_instructions=(
+                str(row['previous_instructions'])
+                if row['previous_instructions'] is not None
+                else None
+            ),
+            updated_by=str(row['updated_by']) if row['updated_by'] is not None else None,
+            updated_at=datetime.fromisoformat(str(row['updated_at'])),
+        )
 
     @staticmethod
     def _row_to_message(row: aiosqlite.Row) -> ChatMessage:

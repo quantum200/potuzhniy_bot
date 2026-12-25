@@ -22,6 +22,9 @@ from bot.handlers.commands import (
     handle_import,
     handle_menu,
     handle_menu_action_callback,
+    handle_style,
+    handle_style_reset,
+    handle_style_undo,
     handle_summary,
 )
 from bot.keyboards import build_menu_keyboard
@@ -392,5 +395,62 @@ async def test_ask_with_reply_answers_directly_to_highlighted_message() -> None:
         assert call_kwargs['target_message'].author_name == 'Саша'
         final_reply = highlighted._status_msg.edit_text.await_args_list[-1].args[0]
         assert 'Сашо' in final_reply
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_style_edit_undo_reset_and_injection_flow() -> None:
+    config = _test_config()
+    store = SQLiteMessageStore(':memory:', max_buffer_per_chat=500)
+    await store.init()
+    try:
+        fake_bot = SimpleNamespace(
+            send_chat_action=AsyncMock(),
+            get_chat_member=AsyncMock(return_value=SimpleNamespace(status=ChatMemberStatus.ADMINISTRATOR)),
+        )
+        fake_gemini = SimpleNamespace(
+            update_style_instructions=AsyncMock(return_value='- Жартуй про сервер Колі'),
+            reply_to_message=AsyncMock(
+                return_value=AnalysisResult(text='Сервер Колі тримається потужно!', sources=[], used_search=False)
+            ),
+        )
+        guard = ChatExecutionGuard(cooldown_seconds=0)
+
+        edit_msg = _fake_tg_message(message_id=60, text='/style жартуй про сервер Колі', full_name='Саша')
+        await handle_style(
+            message=edit_msg,
+            command=CommandObject(prefix='/', command='style', args='жартуй про сервер Колі'),
+            bot=fake_bot,
+            store=store,
+            gemini=fake_gemini,
+            guard=guard,
+            config=config,
+        )
+        saved = await store.get_chat_style(-100500)
+        assert saved is not None
+        assert saved.instructions == '- Жартуй про сервер Колі'
+
+        ask_msg = _fake_tg_message(message_id=61, text='/ask як там сервер?', full_name='Коля')
+        await handle_ask(
+            message=ask_msg,
+            command=CommandObject(prefix='/', command='ask', args='як там сервер?'),
+            bot=fake_bot,
+            store=store,
+            gemini=fake_gemini,
+            guard=guard,
+            config=config,
+        )
+        assert fake_gemini.reply_to_message.await_args.kwargs['custom_style'] == '- Жартуй про сервер Колі'
+
+        undo_msg = _fake_tg_message(message_id=62, text='/style_undo', full_name='Коля')
+        await handle_style_undo(message=undo_msg, store=store, config=config)
+        reverted = await store.get_chat_style(-100500)
+        assert reverted is not None
+        assert reverted.instructions == ''
+
+        reset_msg = _fake_tg_message(message_id=63, text='/style_reset', full_name='Коля')
+        await handle_style_reset(message=reset_msg, bot=fake_bot, store=store, config=config)
+        assert await store.get_chat_style(-100500) is None
     finally:
         await store.close()

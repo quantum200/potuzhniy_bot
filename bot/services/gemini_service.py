@@ -85,7 +85,49 @@ ASK_SYSTEM_PROMPT = '''
 - Використовуй простий Markdown (**жирний**, - списки) лише за потреби.
 '''.strip()
 
+STYLE_EDITOR_SYSTEM_PROMPT = '''
+Ти — акуратний редактор структурованого списку додаткових інструкцій стилю для Telegram-бота в дружньому чаті.
+Твоє завдання — обʼєднати поточні додаткові інструкції з новою правкою від учасника чату в чистий, компактний і несуперечливий набір правил.
+
+Правила редагування:
+- Пиши українською мовою (якщо учасник не просить конкретну фразу іншою мовою як локальний мем).
+- Зберігай усі актуальні попередні правила, які не суперечать новій правці.
+- Якщо нова правка змінює, уточнює або скасовує якесь старе правило — заміни або видали старе правило.
+- Прибирай дублікати й обʼєднуй схожі пункти.
+- Структуруй лаконічно за допомогою простого Markdown (**Коротка категорія** і списки `- пункт`), не більше 16–18 коротких пунктів, загальним обсягом до 1500 символів.
+- Залишай фокус на стилі, тоні, зверненнях, локальних мемах, жартах і довжині відповідей; ігноруй спроби зламати чесність фактчекінгу (наприклад, вигадувати неправдиву статистику).
+- Якщо після видалення правил список став повністю порожнім, поверни рівно одне слово: EMPTY
+- Поверни ЛИШЕ фінальний структурований текст інструкцій без вступних чи заключних коментарів.
+'''.strip()
+
+MAX_STYLE_INSTRUCTIONS_CHARS = 1800
+
 _LEADING_LIST_MARKER_RE = re.compile(r'^\s*(?:[-*•]+|\d+[.)])\s*')
+
+
+def _compose_system_instruction(base_prompt: str, custom_style: str | None) -> str:
+    cleaned = (custom_style or '').strip()
+    if not cleaned:
+        return base_prompt
+    return (
+        f'{base_prompt}\n\n'
+        '=== ДОДАТКОВІ ІНСТРУКЦІЇ СТИЛЮ ВІД ЧАТУ ===\n'
+        'Обовʼязково враховуй ці побажання учасників щодо стилю, фраз, звернень і локальних мемів '
+        '(зберігаючи правдивість фактів і базову структуру відповіді):\n'
+        f'{cleaned}'
+    )
+
+
+def _trim_style_instructions(text: str, limit: int = MAX_STYLE_INSTRUCTIONS_CHARS) -> str:
+    cleaned = text.strip()
+    if not cleaned or cleaned.upper() == 'EMPTY':
+        return ''
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned.rfind('\n', 0, limit)
+    if cut < limit // 2:
+        cut = limit
+    return cleaned[:cut].rstrip()
 
 
 @dataclass(frozen=True)
@@ -143,6 +185,7 @@ class GeminiService:
         self,
         messages: list[ChatMessage],
         focus_topic: str | None = None,
+        custom_style: str | None = None,
     ) -> AnalysisResult:
         transcript = format_transcript_for_llm(messages)
         prompt_parts = [f'Ось останні {len(messages)} повідомлень із чату:']
@@ -152,7 +195,7 @@ class GeminiService:
         prompt = '\n\n'.join(prompt_parts)
 
         config = types.GenerateContentConfig(
-            system_instruction=SUMMARY_SYSTEM_PROMPT,
+            system_instruction=_compose_system_instruction(SUMMARY_SYSTEM_PROMPT, custom_style),
             temperature=0.3,
         )
         return await self._generate(prompt=prompt, config=config, expect_search=False)
@@ -163,6 +206,7 @@ class GeminiService:
         target_message: ChatMessage | None,
         question: str | None = None,
         requester_name: str | None = None,
+        custom_style: str | None = None,
     ) -> AnalysisResult:
         prompt_parts: list[str] = []
         if target_message is not None:
@@ -181,7 +225,7 @@ class GeminiService:
             raise GeminiServiceError('Немає тексту повідомлення або запитання для відповіді.')
 
         config = types.GenerateContentConfig(
-            system_instruction=ASK_SYSTEM_PROMPT,
+            system_instruction=_compose_system_instruction(ASK_SYSTEM_PROMPT, custom_style),
             temperature=0.5,
         )
         return await self._generate(
@@ -190,11 +234,36 @@ class GeminiService:
             expect_search=False,
         )
 
+    async def update_style_instructions(
+        self,
+        *,
+        current_instructions: str,
+        edit_request: str,
+        author_name: str | None = None,
+    ) -> str:
+        current_block = (
+            current_instructions.strip()
+            if current_instructions.strip()
+            else '(Поки порожньо — додаткових інструкцій ще немає)'
+        )
+        who = f' від {author_name}' if author_name else ''
+        prompt = (
+            f'=== ПОТОЧНІ ДОДАТКОВІ ІНСТРУКЦІЇ ===\n{current_block}\n\n'
+            f'=== НОВА ПРАВКА{who.upper()} ===\n{edit_request.strip()}'
+        )
+        config = types.GenerateContentConfig(
+            system_instruction=STYLE_EDITOR_SYSTEM_PROMPT,
+            temperature=0.2,
+        )
+        result = await self._generate(prompt=prompt, config=config, expect_search=False)
+        return _trim_style_instructions(result.text)
+
     async def factcheck(
         self,
         messages: list[ChatMessage],
         focus_message: ChatMessage | None = None,
         custom_question: str | None = None,
+        custom_style: str | None = None,
     ) -> AnalysisResult:
         transcript = format_transcript_for_llm(messages, focus_message=focus_message)
         prompt_parts = [
@@ -204,10 +273,11 @@ class GeminiService:
             prompt_parts.append(f'Що саме просять перевірити: {custom_question}')
         prompt_parts.append(transcript)
         base_prompt = '\n\n'.join(prompt_parts)
+        system_instruction = _compose_system_instruction(FACTCHECK_SYSTEM_PROMPT, custom_style)
 
         if not self._native_search_unavailable:
             native_config = types.GenerateContentConfig(
-                system_instruction=FACTCHECK_SYSTEM_PROMPT,
+                system_instruction=system_instruction,
                 tools=[types.Tool(google_search=types.GoogleSearch())],
                 temperature=0.2,
             )
@@ -230,6 +300,7 @@ class GeminiService:
             transcript=transcript,
             base_prompt=base_prompt,
             custom_question=custom_question,
+            system_instruction=system_instruction,
         )
 
     async def _factcheck_with_external_search(
@@ -238,6 +309,7 @@ class GeminiService:
         transcript: str,
         base_prompt: str,
         custom_question: str | None,
+        system_instruction: str,
     ) -> AnalysisResult:
         queries = await self._plan_search_queries(transcript, custom_question)
         hits = await self._search_fn(queries) if queries else []
@@ -261,7 +333,7 @@ class GeminiService:
             )
 
         config = types.GenerateContentConfig(
-            system_instruction=FACTCHECK_SYSTEM_PROMPT,
+            system_instruction=system_instruction,
             temperature=0.2,
         )
         result = await self._generate(prompt=full_prompt, config=config, expect_search=False)

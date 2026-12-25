@@ -51,6 +51,7 @@ def build_menu_keyboard(max_count: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text='50', callback_data='menu:fact:50'),
     ]
     utility_row = [
+        InlineKeyboardButton(text='Стиль бота', callback_data='menu:style'),
         InlineKeyboardButton(text='Статус буфера', callback_data='menu:status'),
         InlineKeyboardButton(text='Інструкція', callback_data='menu:help'),
     ]

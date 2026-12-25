@@ -13,3 +13,12 @@ class ChatMessage:
     reply_to_author: str | None
     reply_to_message_id: int | None
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class ChatStyle:
+    chat_id: int
+    instructions: str
+    previous_instructions: str | None
+    updated_by: str | None
+    updated_at: datetime

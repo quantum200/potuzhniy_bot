@@ -88,3 +88,31 @@ async def test_save_messages_batch_inserts_and_prunes_to_buffer_limit() -> None:
         assert [m.message_id for m in recent] == [3, 4, 5, 6]
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_style_save_undo_and_reset() -> None:
+    store = SQLiteMessageStore(':memory:', max_buffer_per_chat=50)
+    await store.init()
+    try:
+        assert await store.get_chat_style(-100100) is None
+        assert await store.undo_chat_style(-100100) is None
+
+        v1 = await store.save_chat_style(-100100, '- Правило 1', updated_by='Коля')
+        assert v1.instructions == '- Правило 1'
+        assert v1.previous_instructions == ''
+
+        v2 = await store.save_chat_style(-100100, '- Правило 1\n- Правило 2', updated_by='Саша')
+        assert v2.previous_instructions == '- Правило 1'
+
+        reverted = await store.undo_chat_style(-100100, updated_by='Олег')
+        assert reverted is not None
+        assert reverted.instructions == '- Правило 1'
+        assert reverted.previous_instructions is None
+
+        assert await store.undo_chat_style(-100100) is None
+        assert await store.reset_chat_style(-100100) is True
+        assert await store.get_chat_style(-100100) is None
+        assert await store.reset_chat_style(-100100) is False
+    finally:
+        await store.close()

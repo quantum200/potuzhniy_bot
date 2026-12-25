@@ -138,3 +138,37 @@ async def test_factcheck_falls_back_to_external_web_search_on_429() -> None:
     assert result.sources[0].uri == 'https://focus.ua/example'
     assert '68 нардепів' in result.text
     mock_search.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_update_style_instructions_and_custom_style_injection() -> None:
+    service = GeminiService(api_key='test-key', model='gemini-3.5-flash-lite')
+    structured_response = SimpleNamespace(
+        text='**Локальні меми**\n- Жартуй про сервер Колі',
+        candidates=[],
+    )
+    summary_response = SimpleNamespace(
+        text='**Головні теми**\n- Тест',
+        candidates=[],
+    )
+    empty_response = SimpleNamespace(text='EMPTY', candidates=[])
+    mock_generate = AsyncMock(side_effect=[structured_response, summary_response, empty_response])
+    service._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=mock_generate)))
+
+    updated = await service.update_style_instructions(
+        current_instructions='',
+        edit_request='Жартуй про сервер Колі',
+        author_name='Саша',
+    )
+    assert 'Жартуй про сервер Колі' in updated
+
+    await service.summarize(_sample_messages(), custom_style=updated)
+    summary_config = mock_generate.await_args_list[1].kwargs['config']
+    assert 'ДОДАТКОВІ ІНСТРУКЦІЇ СТИЛЮ ВІД ЧАТУ' in summary_config.system_instruction
+    assert 'Жартуй про сервер Колі' in summary_config.system_instruction
+
+    cleared = await service.update_style_instructions(
+        current_instructions=updated,
+        edit_request='Прибери все',
+    )
+    assert cleared == ''

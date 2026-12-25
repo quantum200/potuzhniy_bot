@@ -18,7 +18,7 @@ from bot.keyboards import (
 )
 from bot.services.gemini_service import AnalysisResult, GeminiService, GeminiServiceError
 from bot.storage.base import MessageStore
-from bot.storage.models import ChatMessage
+from bot.storage.models import ChatMessage, ChatStyle
 from bot.utils.export_parser import ExportParseError, parse_telegram_export_json
 from bot.utils.formatting import (
     format_sources_html,
@@ -92,11 +92,44 @@ def _help_text(config: Config) -> str:
         '• Відповідайте реплаєм на конкретне повідомлення й напишіть <code>/ask</code> (або <code>/ask питання</code>) — відповім саме на це повідомлення\n'
         '• <code>/ask ваше питання</code> — пряме запитання до бота\n'
         '• Відповідайте реплаєм на суперечливе повідомлення й напишіть <code>/fact</code> — перевірю саме це твердження\n'
+        '• <code>/style</code> — переглянути поточні додаткові інструкції стилю чату\n'
+        '• <code>/style правка</code> — оновити стиль, меми чи локальні жарти (ШІ сам структурує правила)\n'
+        '• <code>/style_undo</code> — відкотити останню правку стилю\n'
+        '• <code>/style_reset</code> — скинути додатковий стиль до базового (лише адміни)\n'
         '• <code>/import</code> — завантажити старі повідомлення з експорту Telegram Desktop (<code>result.json</code>)\n'
         '• <code>/status</code> — скільки повідомлень зараз у буфері\n'
         '• <code>/clear</code> — очистити буфер повідомлень (у групі — лише адміністратори)\n\n'
         f'Максимум за один запит: <b>{config.max_messages_per_request}</b> повід.'
     )
+
+
+def _format_style_card(style: ChatStyle | None) -> str:
+    if style is None or not style.instructions.strip():
+        return (
+            '<b>Додаткові інструкції стилю чату</b>\n\n'
+            'Поки порожньо — діє лише базовий мемний стиль.\n\n'
+            '<b>Як додати або змінити правила прямо тут:</b>\n'
+            '• <code>/style додай мем: коли згадують Колю, жартуй про його сервер</code>\n'
+            '• <code>/style відповідай коротше і частіше кажи "потужно"</code>\n'
+            '• <code>/style прибери звернення "шановні українці"</code>\n'
+            '• <code>/style_undo</code> — відкотити останню правку\n'
+            '• <code>/style_reset</code> — скинути до базового (лише адміни)'
+        )
+
+    body_html = markdown_to_telegram_html(style.instructions)
+    footer_parts: list[str] = []
+    if style.updated_by:
+        footer_parts.append(f'Оновив: {html.escape(style.updated_by, quote=False)}')
+    footer_parts.append('Правка: <code>/style текст</code> · Відкат: <code>/style_undo</code>')
+    footer = '\n'.join(footer_parts)
+    return f'<b>Додаткові інструкції стилю чату</b>\n\n{body_html}\n\n<i>{footer}</i>'
+
+
+async def _load_custom_style(store: MessageStore, chat_id: int) -> str | None:
+    style = await store.get_chat_style(chat_id)
+    if style is None or not style.instructions.strip():
+        return None
+    return style.instructions
 
 
 def _format_final_html(
@@ -211,16 +244,19 @@ async def _execute_analysis(
             except Exception:
                 pass
 
+            custom_style = await _load_custom_style(store, chat_id)
             if mode == 'fact':
                 result = await gemini.factcheck(
                     messages=messages,
                     focus_message=focus_message,
                     custom_question=focus_note,
+                    custom_style=custom_style,
                 )
             else:
                 result = await gemini.summarize(
                     messages=messages,
                     focus_topic=focus_note,
+                    custom_style=custom_style,
                 )
 
             final_html = _format_final_html(
@@ -275,7 +311,8 @@ async def handle_menu(message: Message, config: Config) -> None:
         '• <b>Фактчек</b> — розбір суперечки з пошуком фактів та цифр в інтернеті\n'
         '• Своя кількість: <code>/summary 35</code> або <code>/fact 20</code>\n'
         '• Відповісти на конкретне повідомлення: зробіть reply і напишіть <code>/ask</code>\n'
-        '• Перевірити конкретне повідомлення: зробіть reply і напишіть <code>/fact</code>'
+        '• Перевірити конкретне повідомлення: зробіть reply і напишіть <code>/fact</code>\n'
+        '• Навчити новим мемам/правилам: <code>/style ваша правка</code>'
     )
     await message.answer(
         text,
@@ -536,10 +573,12 @@ async def handle_ask(
             except Exception:
                 pass
 
+            custom_style = await _load_custom_style(store, message.chat.id)
             result = await gemini.reply_to_message(
                 target_message=target_record,
                 question=question,
                 requester_name=requester_name,
+                custom_style=custom_style,
             )
             html_body = markdown_to_telegram_html(result.text)
             await _deliver_html_response(
@@ -565,6 +604,136 @@ async def handle_ask(
             'Сталася внутрішня помилка під час відповіді. Спробуйте пізніше.',
             parse_mode=None,
         )
+
+
+@router.message(Command('style', 'rules', 'prompt'))
+async def handle_style(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    store: MessageStore,
+    gemini: GeminiService,
+    guard: ChatExecutionGuard,
+    config: Config,
+) -> None:
+    if not _is_chat_allowed(message.chat.id, config):
+        return
+
+    edit_request = (command.args or '').strip()
+    if (
+        not edit_request
+        and message.reply_to_message is not None
+        and message.reply_to_message.forum_topic_created is None
+    ):
+        replied = build_chat_message(message.reply_to_message)
+        if replied is not None:
+            edit_request = replied.text
+
+    current_style = await store.get_chat_style(message.chat.id)
+    if not edit_request:
+        await message.reply(_format_style_card(current_style), parse_mode=ParseMode.HTML)
+        return
+
+    status_message = await message.reply('Структурую й оновлюю інструкції стилю...')
+    thread_id = _resolve_query_thread_id(message)
+    author_name = extract_author_name(message)
+
+    try:
+        async with guard.acquire(message.chat.id):
+            try:
+                await bot.send_chat_action(
+                    chat_id=message.chat.id,
+                    action=ChatAction.TYPING,
+                    message_thread_id=thread_id,
+                )
+            except Exception:
+                pass
+
+            updated_text = await gemini.update_style_instructions(
+                current_instructions=current_style.instructions if current_style is not None else '',
+                edit_request=edit_request,
+                author_name=author_name,
+            )
+            saved_style = await store.save_chat_style(
+                chat_id=message.chat.id,
+                instructions=updated_text,
+                updated_by=author_name,
+            )
+            card_html = _format_style_card(saved_style)
+            await _deliver_html_response(
+                status_message=status_message,
+                html_text=f'<b>Стиль оновлено.</b>\n\n{card_html}',
+                plain_fallback=saved_style.instructions or 'Додаткові інструкції очищено.',
+            )
+    except ChatBusyError:
+        await status_message.edit_text(
+            'У цьому чаті вже виконується запит. Дочекайтеся завершення.',
+            parse_mode=None,
+        )
+    except ChatCooldownError as exc:
+        await status_message.edit_text(
+            f'Занадто часто. Повторіть через {exc.remaining_seconds} сек.',
+            parse_mode=None,
+        )
+    except GeminiServiceError as exc:
+        await status_message.edit_text(exc.user_message, parse_mode=None)
+    except Exception:
+        logger.exception('Unexpected error while updating chat style in chat %s', message.chat.id)
+        await status_message.edit_text(
+            'Не вдалося оновити інструкції стилю. Спробуйте пізніше.',
+            parse_mode=None,
+        )
+
+
+@router.message(Command('style_undo'))
+async def handle_style_undo(
+    message: Message,
+    store: MessageStore,
+    config: Config,
+) -> None:
+    if not _is_chat_allowed(message.chat.id, config):
+        return
+
+    restored = await store.undo_chat_style(
+        chat_id=message.chat.id,
+        updated_by=extract_author_name(message),
+    )
+    if restored is None:
+        await message.reply('Немає попередньої версії стилю для відкату.')
+        return
+    if not restored.instructions.strip():
+        await message.reply('Останню правку скасовано. Додаткові інструкції тепер порожні (діє базовий стиль).')
+        return
+    await message.reply(
+        f'<b>Повернуто попередню версію стилю.</b>\n\n{_format_style_card(restored)}',
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@router.message(Command('style_reset'))
+async def handle_style_reset(
+    message: Message,
+    bot: Bot,
+    store: MessageStore,
+    config: Config,
+) -> None:
+    if not _is_chat_allowed(message.chat.id, config):
+        return
+
+    try:
+        is_admin = await _is_group_admin(message, bot)
+    except Exception:
+        await message.reply('Не вдалося перевірити права адміністратора.')
+        return
+    if not is_admin:
+        await message.reply('Скидати додаткові інструкції стилю в групі можуть лише адміністратори.')
+        return
+
+    deleted = await store.reset_chat_style(message.chat.id)
+    if deleted:
+        await message.reply('Додаткові інструкції стилю скинуто. Тепер діє базовий стиль.')
+    else:
+        await message.reply('Додаткових інструкцій і так не було — діє базовий стиль.')
 
 
 @router.message(Command('fact', 'check', 'debate'))
@@ -714,6 +883,24 @@ async def handle_menu_status_callback(
         f'Chat ID: {callback.message.chat.id}'
     )
     await callback.answer(alert_text, show_alert=True)
+
+
+@router.callback_query(F.data == 'menu:style')
+async def handle_menu_style_callback(
+    callback: CallbackQuery,
+    store: MessageStore,
+    config: Config,
+) -> None:
+    if callback.message is None or not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+    if not _is_chat_allowed(callback.message.chat.id, config):
+        await callback.answer('Чат не дозволено.', show_alert=True)
+        return
+
+    await callback.answer()
+    current_style = await store.get_chat_style(callback.message.chat.id)
+    await callback.message.answer(_format_style_card(current_style), parse_mode=ParseMode.HTML)
 
 
 @router.callback_query(F.data == 'menu:help')
