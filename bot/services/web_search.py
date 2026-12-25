@@ -39,7 +39,9 @@ def _search_sync(
                 uri = str(item.get('href') or item.get('url') or '').strip()
                 title = str(item.get('title') or '').strip()
                 snippet = str(item.get('body') or item.get('snippet') or '').strip()
-                if not uri or uri in seen_uris:
+                if not (uri.startswith('https://') or uri.startswith('http://')):
+                    continue
+                if uri in seen_uris:
                     continue
                 seen_uris.add(uri)
                 hits.append(WebSearchHit(title=title or uri, uri=uri, snippet=snippet))
