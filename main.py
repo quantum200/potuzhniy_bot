@@ -22,6 +22,7 @@ BOT_COMMANDS = [
     BotCommand(command='menu', description='Панель керування з кнопками (можна закріпити)'),
     BotCommand(command='summary', description='Короткий підсумок чату (10/50/100/200/500)'),
     BotCommand(command='fact', description='Перевірка фактів у суперечці через інтернет'),
+    BotCommand(command='ask', description='Відповісти на виділене повідомлення (Reply) або питання'),
     BotCommand(command='import', description='Імпорт старих повідомлень із result.json'),
     BotCommand(command='status', description='Скільки повідомлень у буфері чату'),
     BotCommand(command='clear', description='Очистити буфер повідомлень чату'),

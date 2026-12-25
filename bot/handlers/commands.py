@@ -9,7 +9,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Document, LinkPreviewOptions, Message
 
 from bot.config import Config
-from bot.handlers.collector import build_chat_message
+from bot.handlers.collector import build_chat_message, extract_author_name
 from bot.keyboards import (
     FACTCHECK_PRESETS,
     SUMMARY_PRESETS,
@@ -89,6 +89,8 @@ def _help_text(config: Config) -> str:
         '• <code>/summary 100 про поїздку</code> — підсумок із фокусом на конкретну тему\n'
         '• <code>/fact</code> — обрати кнопками кількість повідомлень для розбору суперечки через інтернет\n'
         '• <code>/fact 15</code> — перевірити факти та статистику за останніми 15 повідомленнями\n'
+        '• Відповідайте реплаєм на конкретне повідомлення й напишіть <code>/ask</code> (або <code>/ask питання</code>) — відповім саме на це повідомлення\n'
+        '• <code>/ask ваше питання</code> — пряме запитання до бота\n'
         '• Відповідайте реплаєм на суперечливе повідомлення й напишіть <code>/fact</code> — перевірю саме це твердження\n'
         '• <code>/import</code> — завантажити старі повідомлення з експорту Telegram Desktop (<code>result.json</code>)\n'
         '• <code>/status</code> — скільки повідомлень зараз у буфері\n'
@@ -272,6 +274,7 @@ async def handle_menu(message: Message, config: Config) -> None:
         '• <b>Підсумок</b> — коротко, про що спілкувалися і хто якої думки\n'
         '• <b>Фактчек</b> — розбір суперечки з пошуком фактів та цифр в інтернеті\n'
         '• Своя кількість: <code>/summary 35</code> або <code>/fact 20</code>\n'
+        '• Відповісти на конкретне повідомлення: зробіть reply і напишіть <code>/ask</code>\n'
         '• Перевірити конкретне повідомлення: зробіть reply і напишіть <code>/fact</code>'
     )
     await message.answer(
@@ -475,6 +478,95 @@ async def handle_summary(
     )
 
 
+async def _reply_safely(primary_target: Message, fallback_target: Message, text: str) -> Message:
+    try:
+        return await primary_target.reply(text)
+    except Exception:
+        return await fallback_target.reply(text)
+
+
+@router.message(Command('ask', 'say', 'reply'))
+async def handle_ask(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    store: MessageStore,
+    gemini: GeminiService,
+    guard: ChatExecutionGuard,
+    config: Config,
+) -> None:
+    if not _is_chat_allowed(message.chat.id, config):
+        return
+
+    question = (command.args or '').strip() or None
+    reply_target: Message | None = None
+    target_record: ChatMessage | None = None
+
+    if message.reply_to_message is not None and message.reply_to_message.forum_topic_created is None:
+        reply_target = message.reply_to_message
+        target_record = build_chat_message(reply_target)
+        if target_record is None:
+            target_record = await store.get_message_by_id(
+                message.chat.id,
+                reply_target.message_id,
+            )
+
+    if target_record is None and question is None:
+        await message.reply(
+            'Зробіть <b>Відповідь (Reply)</b> на конкретне повідомлення й напишіть <code>/ask</code> '
+            '(або <code>/ask ваше уточнення</code>) — відповім прямо на нього.\n'
+            'Або запитайте напряму: <code>/ask Ти справжній Зеленський?</code>',
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    anchor_message = reply_target if reply_target is not None else message
+    status_message = await _reply_safely(anchor_message, message, 'Думаю над відповіддю...')
+    thread_id = _resolve_query_thread_id(message)
+    requester_name = extract_author_name(message)
+
+    try:
+        async with guard.acquire(message.chat.id):
+            try:
+                await bot.send_chat_action(
+                    chat_id=message.chat.id,
+                    action=ChatAction.TYPING,
+                    message_thread_id=thread_id,
+                )
+            except Exception:
+                pass
+
+            result = await gemini.reply_to_message(
+                target_message=target_record,
+                question=question,
+                requester_name=requester_name,
+            )
+            html_body = markdown_to_telegram_html(result.text)
+            await _deliver_html_response(
+                status_message=status_message,
+                html_text=html_body,
+                plain_fallback=result.text,
+            )
+    except ChatBusyError:
+        await status_message.edit_text(
+            'У цьому чаті вже виконується запит. Дочекайтеся завершення.',
+            parse_mode=None,
+        )
+    except ChatCooldownError as exc:
+        await status_message.edit_text(
+            f'Занадто часто. Повторіть через {exc.remaining_seconds} сек.',
+            parse_mode=None,
+        )
+    except GeminiServiceError as exc:
+        await status_message.edit_text(exc.user_message, parse_mode=None)
+    except Exception:
+        logger.exception('Unexpected error while executing /ask in chat %s', message.chat.id)
+        await status_message.edit_text(
+            'Сталася внутрішня помилка під час відповіді. Спробуйте пізніше.',
+            parse_mode=None,
+        )
+
+
 @router.message(Command('fact', 'check', 'debate'))
 async def handle_factcheck(
     message: Message,
@@ -522,7 +614,12 @@ async def handle_factcheck(
     effective_count = (
         count if count is not None else min(config.default_factcheck_count, config.max_messages_per_request)
     )
-    status_message = await message.reply('Готую перевірку фактів...')
+    anchor_message = (
+        message.reply_to_message
+        if focus_message is not None and message.reply_to_message is not None
+        else message
+    )
+    status_message = await _reply_safely(anchor_message, message, 'Готую перевірку фактів...')
     await _execute_analysis(
         bot=bot,
         status_message=status_message,

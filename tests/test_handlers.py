@@ -17,6 +17,7 @@ from bot.handlers.collector import (
 from bot.handlers.commands import (
     _parse_count_and_note,
     _resolve_query_thread_id,
+    handle_ask,
     handle_factcheck,
     handle_import,
     handle_menu,
@@ -343,3 +344,53 @@ def test_thread_id_ignored_for_non_forum_reply_chains() -> None:
     assert _resolve_query_thread_id(non_forum_reply) is None
     assert resolve_storage_thread_id(forum_topic_msg) == 42
     assert _resolve_query_thread_id(forum_topic_msg) == 42
+
+
+@pytest.mark.asyncio
+async def test_ask_with_reply_answers_directly_to_highlighted_message() -> None:
+    config = _test_config()
+    store = SQLiteMessageStore(':memory:', max_buffer_per_chat=500)
+    await store.init()
+    try:
+        highlighted = _fake_tg_message(
+            message_id=50,
+            text='Ти справжній Зеленський?',
+            full_name='Саша',
+        )
+        ask_cmd = _fake_tg_message(
+            message_id=51,
+            text='/ask',
+            full_name='Коля',
+            reply_to_message=highlighted,
+        )
+        fake_bot = SimpleNamespace(send_chat_action=AsyncMock())
+        fake_gemini = SimpleNamespace(
+            reply_to_message=AsyncMock(
+                return_value=AnalysisResult(
+                    text='Сашо, ситуація контрольована — найпотужніший бот на звʼязку.',
+                    sources=[],
+                    used_search=False,
+                )
+            ),
+        )
+        guard = ChatExecutionGuard(cooldown_seconds=0)
+
+        await handle_ask(
+            message=ask_cmd,
+            command=CommandObject(prefix='/', command='ask', args=None),
+            bot=fake_bot,
+            store=store,
+            gemini=fake_gemini,
+            guard=guard,
+            config=config,
+        )
+
+        highlighted.reply.assert_awaited_once()
+        ask_cmd.reply.assert_not_awaited()
+        call_kwargs = fake_gemini.reply_to_message.await_args.kwargs
+        assert call_kwargs['target_message'].text == 'Ти справжній Зеленський?'
+        assert call_kwargs['target_message'].author_name == 'Саша'
+        final_reply = highlighted._status_msg.edit_text.await_args_list[-1].args[0]
+        assert 'Сашо' in final_reply
+    finally:
+        await store.close()

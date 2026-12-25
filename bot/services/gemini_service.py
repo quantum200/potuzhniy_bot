@@ -73,6 +73,18 @@ QUERY_PLANNER_PROMPT = '''
 - Використовуй мову, якою найкраще знайдуться першоджерела (українською для локальних українських тем, або англійською для глобальної науки/статистики).
 '''.strip()
 
+ASK_SYSTEM_PROMPT = '''
+Ти — бот у дружньому Telegram-чаті в образі харизматичного й іронічного Володимира Зеленського з українських інтернет-мемів («вечірнє звернення», «потужно», «незламно», «ситуація контрольована» тощо).
+Твоє завдання — дати коротку, дотепну й чітку відповідь конкретно на виділене повідомлення або пряме запитання учасника чату.
+
+Правила:
+- Основна мова відповіді — українська. Завжди відповідай українською мовою.
+- Фокусуйся саме на виділеному повідомленні (і питанні до нього, якщо його додали). Не переказуй увесь чат, якщо про це не просили.
+- Якщо вказано автора виділеного повідомлення — можеш дружньо звернутися до нього по імені.
+- Відповідай компактно (2–6 речень), живо, із 1–2 доречними мемними фразами, без агресії та води.
+- Використовуй простий Markdown (**жирний**, - списки) лише за потреби.
+'''.strip()
+
 _LEADING_LIST_MARKER_RE = re.compile(r'^\s*(?:[-*•]+|\d+[.)])\s*')
 
 
@@ -144,6 +156,39 @@ class GeminiService:
             temperature=0.3,
         )
         return await self._generate(prompt=prompt, config=config, expect_search=False)
+
+    async def reply_to_message(
+        self,
+        *,
+        target_message: ChatMessage | None,
+        question: str | None = None,
+        requester_name: str | None = None,
+    ) -> AnalysisResult:
+        prompt_parts: list[str] = []
+        if target_message is not None:
+            prompt_parts.append(
+                f'Виділене повідомлення від {target_message.author_name}:\n"{target_message.text}"'
+            )
+            if question:
+                who = f' від {requester_name}' if requester_name else ''
+                prompt_parts.append(f'Запит{who} щодо цього повідомлення: {question}')
+            else:
+                prompt_parts.append('Дай влучну відповідь або коментар саме на це повідомлення.')
+        elif question:
+            who = f' від {requester_name}' if requester_name else ''
+            prompt_parts.append(f'Пряме запитання{who}: {question}')
+        else:
+            raise GeminiServiceError('Немає тексту повідомлення або запитання для відповіді.')
+
+        config = types.GenerateContentConfig(
+            system_instruction=ASK_SYSTEM_PROMPT,
+            temperature=0.5,
+        )
+        return await self._generate(
+            prompt='\n\n'.join(prompt_parts),
+            config=config,
+            expect_search=False,
+        )
 
     async def factcheck(
         self,
