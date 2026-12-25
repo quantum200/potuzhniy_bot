@@ -47,25 +47,44 @@ def build_dispatcher(
     dp.include_router(commands_router)
     dp.include_router(collector_router)
 
-    async def on_startup(bot: Bot) -> None:
-        await store.init()
+    background_tasks: set[asyncio.Task[None]] = set()
+
+    async def _sync_telegram_setup(bot: Bot) -> None:
         try:
             await bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeDefault())
             await bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeAllGroupChats())
         except Exception:
             logger.exception('Failed to register bot command menu')
+
         if config.use_webhook and config.webhook_url:
-            await bot.set_webhook(
-                url=config.webhook_url,
-                secret_token=config.webhook_secret,
-                allowed_updates=['message', 'edited_message', 'callback_query'],
-            )
-            logger.info('Webhook configured at %s', config.webhook_url)
+            try:
+                info = await bot.get_webhook_info()
+                if info.url != config.webhook_url or info.pending_update_count > 0:
+                    await bot.set_webhook(
+                        url=config.webhook_url,
+                        secret_token=config.webhook_secret,
+                        allowed_updates=['message', 'edited_message', 'callback_query'],
+                    )
+                    logger.info('Webhook configured at %s', config.webhook_url)
+                else:
+                    logger.info('Webhook already active at %s', config.webhook_url)
+            except Exception:
+                logger.exception('Failed to synchronize Telegram webhook')
+
+    async def on_startup(bot: Bot) -> None:
+        await store.init()
+        if config.use_webhook and config.webhook_url:
+            task = asyncio.create_task(_sync_telegram_setup(bot))
+            background_tasks.add(task)
+            task.add_done_callback(background_tasks.discard)
         else:
+            await _sync_telegram_setup(bot)
             await bot.delete_webhook(drop_pending_updates=False)
             logger.info('Running in long polling mode')
 
     async def on_shutdown(bot: Bot) -> None:
+        for task in list(background_tasks):
+            task.cancel()
         await gemini.close()
         await store.close()
         logger.info('Resources closed cleanly')

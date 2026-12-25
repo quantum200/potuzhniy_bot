@@ -22,10 +22,16 @@ class PostgresMessageStore(MessageStore):
     async def init(self) -> None:
         self._pool = AsyncConnectionPool(
             conninfo=self._dsn,
-            min_size=1,
+            min_size=0,
             max_size=5,
+            max_idle=240,
+            max_lifetime=1800,
             open=False,
-            kwargs={'row_factory': dict_row, 'prepare_threshold': None},
+            kwargs={
+                'row_factory': dict_row,
+                'prepare_threshold': None,
+                'connect_timeout': 15,
+            },
             check=AsyncConnectionPool.check_connection,
         )
         await self._pool.open()
