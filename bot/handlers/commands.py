@@ -39,7 +39,7 @@ def _is_chat_allowed(chat_id: int, config: Config) -> bool:
 
 
 def _resolve_query_thread_id(message: Message) -> int | None:
-    if message.message_thread_id:
+    if message.is_topic_message and message.message_thread_id:
         return message.message_thread_id
     return None
 

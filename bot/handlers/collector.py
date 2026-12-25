@@ -57,9 +57,9 @@ def extract_message_text(message: Message) -> str | None:
 
 
 def resolve_storage_thread_id(message: Message) -> int:
-    if message.is_automatic_forward:
-        return message.message_id
-    return message.message_thread_id or 0
+    if message.is_topic_message and message.message_thread_id:
+        return message.message_thread_id
+    return 0
 
 
 def build_chat_message(message: Message) -> ChatMessage | None:

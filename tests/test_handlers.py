@@ -9,9 +9,14 @@ from aiogram.types import Message
 import pytest
 
 from bot.config import Config
-from bot.handlers.collector import collect_edited_message, collect_message
+from bot.handlers.collector import (
+    collect_edited_message,
+    collect_message,
+    resolve_storage_thread_id,
+)
 from bot.handlers.commands import (
     _parse_count_and_note,
+    _resolve_query_thread_id,
     handle_factcheck,
     handle_import,
     handle_menu,
@@ -56,6 +61,7 @@ def _fake_tg_message(
     full_name: str = 'Іван',
     is_bot: bool = False,
     thread_id: int | None = None,
+    is_topic_message: bool = False,
     reply_to_message: object | None = None,
 ) -> SimpleNamespace:
     status_msg = SimpleNamespace(
@@ -76,6 +82,7 @@ def _fake_tg_message(
         sender_chat=None,
         forward_origin=None,
         is_automatic_forward=False,
+        is_topic_message=is_topic_message,
         message_thread_id=thread_id,
         reply_to_message=reply_to_message,
         forum_topic_created=None,
@@ -231,6 +238,7 @@ async def test_menu_keyboard_includes_500_and_menu_callback_preserves_pinned_mes
         fresh_status = SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock())
         pinned_message = MagicMock(spec=Message)
         pinned_message.chat = SimpleNamespace(id=-100500, type=ChatType.SUPERGROUP)
+        pinned_message.is_topic_message = False
         pinned_message.message_thread_id = None
         pinned_message.answer = AsyncMock(return_value=fresh_status)
         pinned_message.edit_text = AsyncMock()
@@ -315,3 +323,23 @@ async def test_import_command_loads_messages_from_telegram_json() -> None:
         assert 'Імпортовано <b>2</b> повідомлень.' in final_edit
     finally:
         await store.close()
+
+
+def test_thread_id_ignored_for_non_forum_reply_chains() -> None:
+    non_forum_reply = _fake_tg_message(
+        message_id=16310,
+        text='/summary',
+        thread_id=16308,
+        is_topic_message=False,
+    )
+    forum_topic_msg = _fake_tg_message(
+        message_id=16311,
+        text='/summary',
+        thread_id=42,
+        is_topic_message=True,
+    )
+
+    assert resolve_storage_thread_id(non_forum_reply) == 0
+    assert _resolve_query_thread_id(non_forum_reply) is None
+    assert resolve_storage_thread_id(forum_topic_msg) == 42
+    assert _resolve_query_thread_id(forum_topic_msg) == 42
